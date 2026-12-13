@@ -15,6 +15,8 @@ from app.models.heart_rate_detail import HeartRateDetail
 from app.models.sleep_daily import SleepDaily
 from app.models.sleep_detail import SleepDetail
 from app.models.sleep_nap import SleepNap
+from app.models.hrv_daily import HrvDaily
+from app.models.hrv_reading import HrvReading
 from app.models.base_connect import BaseConnect
 from app.models.user import User
 from app.core.security import get_current_user, get_current_user_optional
@@ -652,6 +654,229 @@ def get_daily_sleep(
                 for nap in nap_records
             ],
         },
+    }
+
+
+# ==================== HRV ====================
+
+
+@router.get("/syncDailyHRV")
+def sync_daily_hrv(
+    date: str = Query(None, description="日期，格式 YYYY-MM-DD，默认为今天"),
+    current_user: User = Depends(get_sync_principal),
+    db: Session = Depends(get_db),
+):
+    """
+    获取并保存指定日期的佳明 HRV 数据。
+
+    口径：date 传**起床那天**（佳明 calendarDate）。
+    例如 12/11 晚上睡到 12/12 早上，应传 2026-12-12。
+    当天没有任何 HRV 记录时返回 has_data=false，不报错。
+    """
+    connect = _find_garmin_cn_connect(db, current_user.id)
+
+    if date is None:
+        date = _today_in_user_tz(current_user)
+
+    result = garmin_service.save_garmin_daily_hrv(
+        connect_id=connect.id,
+        date=date,
+        db=db,
+        current_user=current_user,
+    )
+    return {"status": "success", "data": result}
+
+
+@router.get("/syncMonthlyHRV")
+def sync_monthly_hrv(
+    month: str = Query(None, description="月份，格式 YYYY-MM，默认为当月"),
+    current_user: User = Depends(get_sync_principal),
+    db: Session = Depends(get_db),
+):
+    """获取并保存指定月份的每一天 HRV 数据（逐日同步，复用 save_garmin_daily_hrv）。
+
+    口径：month 是佳明口径的归属月（起床那天所在月）。
+    当前月只同步到今天（含），避免无谓请求未来日期。
+    """
+    connect = _find_garmin_cn_connect(db, current_user.id)
+    if month is None:
+        month = _today_in_user_tz(current_user)[:7]
+    try:
+        result = garmin_service.sync_monthly_hrv(
+            connect_id=connect.id,
+            month=month,
+            db=db,
+            current_user=current_user,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    return {"status": "success", "data": result}
+
+
+@router.get("/getDailyHRV")
+def get_daily_hrv(
+    date_str: str = Query(None, description="日期，格式 YYYY-MM-DD，默认为今天"),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """
+    获取指定日期的 HRV 汇总 + 夜间逐条读数。
+
+    与睡眠读接口一致：未登录时回退到默认账号 inrenping（兼容分享图等无 token 调用方）。
+    读数明细通过 daily_id 关联查询，天然按用户隔离。
+    """
+    if current_user is None:
+        current_user = get_user_by_username(db, "inrenping")
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="默认用户 inrenping 不存在",
+        )
+    if date_str is None:
+        date_str = _today_in_user_tz(current_user)
+
+    try:
+        query_date = date.fromisoformat(date_str)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="日期格式错误，请使用 YYYY-MM-DD 格式",
+        )
+
+    daily_record = (
+        db.query(HrvDaily)
+        .filter(
+            HrvDaily.user_id == current_user.id,
+            HrvDaily.calendar_date == query_date,
+        )
+        .first()
+    )
+
+    reading_records = (
+        db.query(HrvReading)
+        .filter(HrvReading.daily_id == daily_record.id)
+        .order_by(HrvReading.reading_time_gmt)
+        .all()
+        if daily_record is not None
+        else []
+    )
+
+    def _iso(value):
+        return value.isoformat() if value else None
+
+    return {
+        "status": "success",
+        "data": {
+            "daily": (
+                {
+                    "calendar_date": daily_record.calendar_date.isoformat(),
+                    "hrv_value": daily_record.hrv_value,
+                    "weekly_avg": daily_record.weekly_avg,
+                    "last_night_5min_high": daily_record.last_night_5min_high,
+                    "baseline_low": daily_record.baseline_low,
+                    "balanced_low": daily_record.balanced_low,
+                    "balanced_upper": daily_record.balanced_upper,
+                    "baseline_marker_value": daily_record.baseline_marker_value,
+                    "status": daily_record.status,
+                    "feedback_phrase": daily_record.feedback_phrase,
+                    "sleep_start_at": _iso(daily_record.sleep_start_at),
+                    "sleep_end_at": _iso(daily_record.sleep_end_at),
+                    "updated_at": _iso(daily_record.updated_at),
+                }
+                if daily_record
+                else None
+            ),
+            "readings": [
+                {
+                    "reading_time_gmt": _iso(reading.reading_time_gmt),
+                    "reading_time_local": _iso(reading.reading_time_local),
+                    "hrv_value": reading.hrv_value,
+                }
+                for reading in reading_records
+            ],
+        },
+    }
+
+
+@router.get("/getMonthlyHRV")
+def get_monthly_hrv(
+    month: str = Query(None, description="月份，格式 YYYY-MM，默认为当月"),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """
+    获取指定月份每天的 HRV 汇总（不含夜间读数明细，避免 payload 过大）。
+
+    只返回库里已有的日期；缺失的日期前端保持空白，不自动补数据。
+    """
+    if current_user is None:
+        current_user = get_user_by_username(db, "inrenping")
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="默认用户 inrenping 不存在",
+        )
+
+    if month is None:
+        month = _today_in_user_tz(current_user)[:7]
+
+    try:
+        year, mon = (int(part) for part in month.split("-"))
+        month_start = date(year, mon, 1)
+        next_year, next_mon = (year + 1, 1) if mon == 12 else (year, mon + 1)
+        month_end = date(next_year, next_mon, 1)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="月份格式错误，请使用 YYYY-MM 格式",
+        )
+
+    records = (
+        db.query(HrvDaily)
+        .filter(
+            HrvDaily.user_id == current_user.id,
+            HrvDaily.calendar_date >= month_start,
+            HrvDaily.calendar_date < month_end,
+        )
+        .order_by(HrvDaily.calendar_date)
+        .all()
+    )
+
+    # 当月缺失日期（供前端触发补拉）；历史月份不计算，避免无谓请求
+    missing_days = []
+    _today_str = _today_in_user_tz(current_user)
+    if month == _today_str[:7]:
+        _today = date.fromisoformat(_today_str)
+        _have = {r.calendar_date for r in records}
+        _cur = month_start
+        while _cur <= _today:
+            if _cur not in _have:
+                missing_days.append(_cur.isoformat())
+            _cur += timedelta(days=1)
+
+    return {
+        "status": "success",
+        "data": [
+            {
+                "calendar_date": r.calendar_date.isoformat(),
+                "hrv_value": r.hrv_value,
+                "weekly_avg": r.weekly_avg,
+                "last_night_5min_high": r.last_night_5min_high,
+                "baseline_low": r.baseline_low,
+                "balanced_low": r.balanced_low,
+                "balanced_upper": r.balanced_upper,
+                "baseline_marker_value": r.baseline_marker_value,
+                "status": r.status,
+                "feedback_phrase": r.feedback_phrase,
+                "sleep_start_at": r.sleep_start_at.isoformat() if r.sleep_start_at else None,
+                "sleep_end_at": r.sleep_end_at.isoformat() if r.sleep_end_at else None,
+            }
+            for r in records
+        ],
+        "missing_days": missing_days,
     }
 
 

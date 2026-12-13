@@ -171,6 +171,13 @@ def _job_sync_sleep_all() -> None:
     )
 
 
+def _job_sync_hrv_all() -> None:
+    _safe_job(
+        "sync_hrv_all",
+        lambda db: garmin_service.sync_daily_hrv_for_all_masters(db),
+    )
+
+
 def _job_sync_fitness_metrics_all() -> None:
     _safe_job(
         "sync_fitness_metrics_all",
@@ -227,6 +234,18 @@ def _register_periodic_sync_jobs() -> None:
         trigger="cron",
         hour="23,1",
         id="sync_sleep_all",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+        max_instances=1,
+    )
+    # HRV：与睡眠同时段（起床后数据才完整）；睡眠同步内部也会顺带拉 HRV，
+    # 这里独立兜底，保证睡眠落库失败时 HRV 仍能同步。
+    scheduler.add_job(
+        _job_sync_hrv_all,
+        trigger="cron",
+        hour="23,1",
+        id="sync_hrv_all",
         replace_existing=True,
         misfire_grace_time=3600,
         coalesce=True,
@@ -290,7 +309,7 @@ def _register_periodic_sync_jobs() -> None:
     # )
     logger.info(
         "[scheduler] registered periodic sync jobs: "
-        "sync_heart_rate_all(0-16,22,23), sync_sleep_all(23,1), "
+        "sync_heart_rate_all(0-16,22,23), sync_sleep_all(23,1), sync_hrv_all(23,1), "
         "sync_fitness_metrics_all(23), sync_main_activity_all(*/6), "
         "refresh_garmin_count(16), sync_google_calendar(0), "
         "backup_fit(0,12) [UTC]"
