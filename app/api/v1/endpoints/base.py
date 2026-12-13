@@ -860,6 +860,108 @@ def get_run_fit(
     }
 
 
+@router.get("/getRunFitTrack/{activity_id}")
+def get_run_fit_track(
+    activity_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    查询单个活动的轨迹折线（纯 SVG 渲染用，WGS84 十进制度）。
+
+    - polyline：抽稀后的 [lat, lon] 点序列（上限 1200 点）
+    - start / end：起终点坐标
+    - km_markers：每公里 marker 坐标（按 t_run_split.start_time 对齐最近 record）
+    """
+    import bisect
+
+    from app.models.run_record import RunRecord
+    from app.models.run_split import RunSplit
+
+    activity = (
+        db.query(BaseActivity)
+        .filter(
+            BaseActivity.user_id == current_user.id,
+            BaseActivity.id == activity_id,
+        )
+        .first()
+    )
+    if not activity:
+        raise HTTPException(status_code=404, detail="未找到对应的活动记录")
+
+    points = (
+        db.query(RunRecord.latitude, RunRecord.longitude, RunRecord.timestamp)
+        .filter(
+            RunRecord.base_activity_id == activity_id,
+            RunRecord.latitude.isnot(None),
+            RunRecord.longitude.isnot(None),
+        )
+        .order_by(RunRecord.timestamp)
+        .all()
+    )
+    if not points:
+        return {
+            "activity_id": activity_id,
+            "polyline": [],
+            "start": None,
+            "end": None,
+            "km_markers": [],
+            "point_count": 0,
+        }
+
+    # 抽稀：点数超过上限时按步长取样（保留首尾）
+    max_points = 1200
+    stride = max(1, -(-len(points) // max_points))
+    sampled = points[::stride]
+    if sampled[-1] is not points[-1]:
+        sampled.append(points[-1])
+
+    polyline = [[float(p.latitude), float(p.longitude)] for p in sampled]
+    start = [float(points[0].latitude), float(points[0].longitude)]
+    end = [float(points[-1].latitude), float(points[-1].longitude)]
+
+    # 每公里 marker：取该段起跑时刻最近的 record 坐标
+    km_markers = []
+    splits = (
+        db.query(RunSplit)
+        .filter(RunSplit.base_activity_id == activity_id)
+        .order_by(RunSplit.lap_index)
+        .all()
+    )
+    if splits:
+        ts_list = [p.timestamp for p in points]
+        for s in splits:
+            if s.start_time is None:
+                continue
+            idx = bisect.bisect_left(ts_list, s.start_time)
+            candidates = [idx - 1, idx]
+            best = None
+            best_diff = None
+            for i in candidates:
+                if 0 <= i < len(points):
+                    diff = abs((points[i].timestamp - s.start_time).total_seconds())
+                    if best_diff is None or diff < best_diff:
+                        best_diff = diff
+                        best = i
+            if best is not None:
+                km_markers.append(
+                    {
+                        "lap_index": s.lap_index,
+                        "lat": float(points[best].latitude),
+                        "lon": float(points[best].longitude),
+                    }
+                )
+
+    return {
+        "activity_id": activity_id,
+        "polyline": polyline,
+        "start": start,
+        "end": end,
+        "km_markers": km_markers,
+        "point_count": len(points),
+    }
+
+
 @router.get("/batchUploadFitToStorage")
 def batch_upload_fit_to_storage(
     limit: int = None,

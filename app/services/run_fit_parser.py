@@ -73,12 +73,22 @@ def _to_int(value):
         return None
 
 
+def _to_degrees(value) -> float | None:
+    """FIT position_lat/long 是 semicircle 单位，换算成十进制度。"""
+    if value is None:
+        return None
+    try:
+        return float(value) * 180.0 / 2**31
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_run_fit(data: bytes) -> dict:
     """解析 FIT 字节，返回 {"splits": [...], "records": [...]}。
 
     splits: lap_index, start_time, distance_m, duration_s, pace_s,
             avg_hr, max_hr, elevation_gain, avg_cadence
-    records: timestamp, hr, speed, elevation
+    records: timestamp, hr, speed, elevation, latitude, longitude
     """
     from fitparse import FitFile
 
@@ -162,6 +172,8 @@ def parse_run_fit(data: bytes) -> dict:
                 "hr": _to_int(_field(mesg, "heart_rate")),
                 "speed": _to_seconds(speed),
                 "elevation": _to_seconds(elevation),
+                "latitude": _to_degrees(_field(mesg, "position_lat")),
+                "longitude": _to_degrees(_field(mesg, "position_long")),
             }
         )
 
@@ -231,6 +243,8 @@ def parse_and_save_activity(
                 hr=r["hr"],
                 speed=r["speed"],
                 elevation=r["elevation"],
+                latitude=r["latitude"],
+                longitude=r["longitude"],
             )
         )
 
