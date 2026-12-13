@@ -760,6 +760,106 @@ def cache_activity_fit(
     )
 
 
+@router.post("/parseRunFit/{activity_id}")
+def parse_run_fit(
+    activity_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    手动触发：解析单个活动的 FIT 文件，落地每公里分段(t_run_split)
+    与每秒点位(t_run_record)。幂等，可重复触发。
+
+    仅支持 Garmin 跑步类活动；非跑步类返回 400。
+    """
+    activity = (
+        db.query(BaseActivity)
+        .filter(
+            BaseActivity.user_id == current_user.id,
+            BaseActivity.id == activity_id,
+        )
+        .first()
+    )
+    if not activity:
+        raise HTTPException(status_code=404, detail="未找到对应的活动记录")
+
+    from app.services.run_fit_parser import parse_and_save_activity
+
+    try:
+        return {"status": "success", **parse_and_save_activity(db, activity, current_user)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        db.rollback()
+        print(f"[parseRunFit] 解析失败 activity_id={activity_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"FIT 解析失败: {str(e)}")
+
+
+@router.get("/getRunFit/{activity_id}")
+def get_run_fit(
+    activity_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    查询单个活动的跑步明细：每公里分段 + 每秒点位。
+    """
+    activity = (
+        db.query(BaseActivity)
+        .filter(
+            BaseActivity.user_id == current_user.id,
+            BaseActivity.id == activity_id,
+        )
+        .first()
+    )
+    if not activity:
+        raise HTTPException(status_code=404, detail="未找到对应的活动记录")
+
+    from app.models.run_record import RunRecord
+    from app.models.run_split import RunSplit
+
+    splits = (
+        db.query(RunSplit)
+        .filter(RunSplit.base_activity_id == activity_id)
+        .order_by(RunSplit.lap_index)
+        .all()
+    )
+    records = (
+        db.query(RunRecord)
+        .filter(RunRecord.base_activity_id == activity_id)
+        .order_by(RunRecord.timestamp)
+        .all()
+    )
+    return {
+        "activity_id": activity_id,
+        "splits": [
+            {
+                "lap_index": s.lap_index,
+                "start_time": s.start_time.isoformat() if s.start_time else None,
+                "distance_m": float(s.distance_m) if s.distance_m is not None else None,
+                "duration_s": float(s.duration_s) if s.duration_s is not None else None,
+                "pace_s": float(s.pace_s) if s.pace_s is not None else None,
+                "avg_hr": s.avg_hr,
+                "max_hr": s.max_hr,
+                "elevation_gain": float(s.elevation_gain) if s.elevation_gain is not None else None,
+                "avg_cadence": s.avg_cadence,
+            }
+            for s in splits
+        ],
+        "records": [
+            {
+                "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+                "hr": r.hr,
+                "speed": float(r.speed) if r.speed is not None else None,
+                "elevation": float(r.elevation) if r.elevation is not None else None,
+            }
+            for r in records
+        ],
+        "split_count": len(splits),
+        "record_count": len(records),
+    }
+
+
 @router.get("/batchUploadFitToStorage")
 def batch_upload_fit_to_storage(
     limit: int = None,

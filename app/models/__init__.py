@@ -7,6 +7,8 @@ from .heart_rate_detail import HeartRateDetail
 from .sleep_daily import SleepDaily
 from .sleep_detail import SleepDetail
 from .sleep_nap import SleepNap
+from .run_split import RunSplit
+from .run_record import RunRecord
 
 __all__ = [
     "GarminFitnessAge",
@@ -18,4 +20,6 @@ __all__ = [
     "SleepDaily",
     "SleepDetail",
     "SleepNap",
+    "RunSplit",
+    "RunRecord",
 ]
