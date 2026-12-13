@@ -424,8 +424,12 @@ def _sync_garmin_activities_internal(
     start: int = 0,
     limit: int = 5,
     incremental: bool = True,
-) -> Tuple[int, int]:
-    """辅助方法：使用本连接独立 client 抓取并保存活动。"""
+) -> Tuple[int, int, list]:
+    """辅助方法：使用本连接独立 client 抓取并保存活动。
+
+    返回 (fetched, saved, new_activity_ids)：new_activity_ids 为本次新入库
+    的活动ID，供同步后触发跑步明细解析使用。
+    """
 
     # 每个连接独立 client，装载本连接凭证，不再依赖全局 garth（避免并发串号）
     api_path = "/activitylist-service/activities/search/activities"
@@ -514,6 +518,7 @@ def _sync_garmin_activities_internal(
     )
 
     saved_count = 0
+    new_activity_objs = []
     for item in activities_data:
         activity_id = str(item.get("activityId")) if item.get("activityId") else None
         if not activity_id:
@@ -582,8 +587,31 @@ def _sync_garmin_activities_internal(
 
         db.add(new_activity)
         saved_count += 1
+        new_activity_objs.append(new_activity)
 
-    return raw_count, saved_count
+    db.flush()
+    return raw_count, saved_count, new_activity_objs
+
+
+def _trigger_run_fit_parse(
+    db: Session, current_user: User, new_activities: list
+) -> None:
+    """best-effort：新入库的 Garmin 跑步活动自动触发 FIT 明细解析。
+
+    解析失败只打印日志，绝不影响同步主流程；非跑步类由解析器自行跳过。
+    """
+    if not new_activities:
+        return
+    from app.services.run_fit_parser import parse_and_save_activity
+
+    for activity in new_activities:
+        try:
+            parse_and_save_activity(db, activity, current_user)
+        except ValueError as e:
+            print(f"[run_fit] 跳过 activity_id={activity.id}: {e}")
+        except Exception as e:
+            db.rollback()
+            print(f"[run_fit] 自动解析失败 activity_id={activity.id}: {e}")
 
 
 def pull_full_garmin_activities(
@@ -602,12 +630,14 @@ def pull_full_garmin_activities(
         raise HTTPException(status_code=404, detail="未找到有效的 Garmin 授权配置")
 
     start, limit, total_saved, total_fetched = 0, 100, 0, 0
+    new_activities = []
     while True:
-        fetched, saved = _sync_garmin_activities_internal(
+        fetched, saved, batch_new = _sync_garmin_activities_internal(
             db, config, current_user, start, limit, incremental
         )
         total_fetched += fetched
         total_saved += saved
+        new_activities.extend(batch_new)
         if fetched < limit:
             break
 
@@ -618,6 +648,7 @@ def pull_full_garmin_activities(
 
     config.last_synced_at = datetime.now(timezone.utc)
     db.commit()
+    _trigger_run_fit_parse(db, current_user, new_activities)
     return {
         "status": "success",
         "fetched_count": total_fetched,
@@ -638,9 +669,12 @@ def sync_new_garmin_activities(
     if not config or not config.access_token:
         raise HTTPException(status_code=404, detail="未找到有效的 Garmin 授权配置")
 
-    fetched, saved = _sync_garmin_activities_internal(db, config, user, 0, limit)
+    fetched, saved, new_activities = _sync_garmin_activities_internal(
+        db, config, user, 0, limit
+    )
     config.last_synced_at = datetime.now(timezone.utc)
     db.commit()
+    _trigger_run_fit_parse(db, user, new_activities)
     return {"status": "success", "fetched_count": fetched, "saved_count": saved}
 
 
