@@ -87,10 +87,7 @@ def test_sleep_and_nap_events():
     assert sleep["end"]["dateTime"].startswith("2026-11-17T07:00:00+08:00")
     assert "得分 80" in sleep["summary"]
 
-    nap = svc.build_nap_event(daily)
-    assert nap["start"] == {"date": "2026-11-17"}
-    assert nap["end"] == {"date": "2026-11-18"}
-    assert "30分钟" in nap["summary"]
+    # 小睡全天占位已废弃：无逐条明细时不再生成任何小睡事件（见下条测试）
 
     # 逐条小睡：带具体时段，key 稳定
     nap_row = SimpleNamespace(
@@ -366,7 +363,7 @@ def test_parse_nap_dtos_extracts_per_nap_times():
 
 
 def test_nap_summary_fallback_only_without_details():
-    """有逐条明细时只发逐条事件；无明细但有汇总秒数时才用全天占位。"""
+    """小睡只发逐条事件；无明细时不再生成全天占位（占位已废弃）。"""
     daily = SimpleNamespace(
         id=7,
         calendar_date=date(2026, 11, 17),
@@ -392,9 +389,12 @@ def test_nap_summary_fallback_only_without_details():
     kinds = {e["extendedProperties"]["private"]["inc_kind"] for e in with_details.values()}
     assert kinds == {"sleep", "nap"}
 
+    # 只有汇总秒数、没有逐条明细：不生成任何小睡事件，更不能有全天占位
     without_details = svc.build_desired_events([daily], [], {}, _tz())
     kinds = {e["extendedProperties"]["private"]["inc_kind"] for e in without_details.values()}
-    assert kinds == {"sleep", "nap-summary"}
+    assert kinds == {"sleep"}
+    for e in without_details.values():
+        assert (e.get("start") or {}).get("date") is None
 
 
 def _http_error(status: int, message: str) -> HttpError:
@@ -493,3 +493,87 @@ def test_sync_calendar_survives_single_event_write_error():
     assert stats["created"] == 1
     assert len(stats["errors"]) == 1
     assert "500" in stats["errors"][0]["error"] or "Backend" in stats["errors"][0]["error"]
+
+
+def test_event_in_window_sleep_uses_wake_date():
+    """睡眠按起床日归属窗口，不能按开始日（前一晚）误判。"""
+    sleep_event = {
+        "id": "s1",
+        "start": {"dateTime": "2026-06-15T22:45:06+08:00"},
+        "end": {"dateTime": "2026-06-16T05:47:06+08:00"},
+        "extendedProperties": {"private": {"inc_kind": "sleep"}},
+    }
+    activity_event = {
+        "id": "a1",
+        "start": {"dateTime": "2026-06-15T21:35:00+08:00"},
+        "end": {"dateTime": "2026-06-15T21:43:00+08:00"},
+        "extendedProperties": {"private": {"inc_kind": "activity"}},
+    }
+    # 6-15 单日窗口：睡眠归 6-16（起床日），不算 6-15 的；运动算
+    assert not svc._event_in_window(sleep_event, date(2026, 6, 15), date(2026, 6, 15))
+    assert svc._event_in_window(sleep_event, date(2026, 6, 16), date(2026, 6, 16))
+    assert svc._event_in_window(activity_event, date(2026, 6, 15), date(2026, 6, 15))
+    # 月窗口右边界：7-1 晚开始、7-2 起床的睡眠不属于 [06-01, 07-01]
+    sleep_jul2 = {
+        "id": "s2",
+        "start": {"dateTime": "2026-07-01T23:00:00+08:00"},
+        "end": {"dateTime": "2026-07-02T06:00:00+08:00"},
+        "extendedProperties": {"private": {"inc_kind": "sleep"}},
+    }
+    assert svc._event_in_window(sleep_event, date(2026, 6, 1), date(2026, 7, 1))
+    assert not svc._event_in_window(sleep_jul2, date(2026, 6, 1), date(2026, 7, 1))
+
+
+def test_sync_calendar_keeps_next_day_sleep_deletes_true_orphan():
+    """对账删除不得误删「起床日=窗口末日+1」的睡眠，但仍要清掉真孤儿。"""
+    db = Mock()
+    db.query.side_effect = lambda model: FakeQuery([])
+    user = SimpleNamespace(id=1, timezone="Asia/Shanghai")
+    service = FakeService()
+
+    boundary_sleep = svc._attach_meta(
+        {
+            "summary": "睡眠 7小时",
+            "start": {
+                "dateTime": "2026-06-15T22:45:06+08:00",
+                "timeZone": "Asia/Shanghai",
+            },
+            "end": {
+                "dateTime": "2026-06-16T05:47:06+08:00",
+                "timeZone": "Asia/Shanghai",
+            },
+        },
+        "sleep",
+        "111",
+    )
+    orphan_activity = svc._attach_meta(
+        {
+            "summary": "旧活动",
+            "start": {
+                "dateTime": "2026-06-15T08:00:00+08:00",
+                "timeZone": "Asia/Shanghai",
+            },
+            "end": {
+                "dateTime": "2026-06-15T09:00:00+08:00",
+                "timeZone": "Asia/Shanghai",
+            },
+        },
+        "activity",
+        "garmin:999",
+    )
+    service._events.store[boundary_sleep["id"]] = boundary_sleep
+    service._events.store[orphan_activity["id"]] = orphan_activity
+
+    stats = svc.sync_calendar(
+        db,
+        user,
+        year=2026,
+        month=6,
+        day=15,
+        dry_run=False,
+        service=service,
+        calendar_id="cal",
+    )
+    assert stats["deleted"] == 1
+    assert boundary_sleep["id"] in service._events.store
+    assert orphan_activity["id"] not in service._events.store

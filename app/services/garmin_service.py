@@ -18,6 +18,8 @@ from app.models.base_connect import BaseConnect
 from app.models.base_activity import BaseActivity
 from app.models.heart_rate_daily import HeartRateDaily
 from app.models.heart_rate_detail import HeartRateDetail
+from app.models.hrv_daily import HrvDaily
+from app.models.hrv_reading import HrvReading
 from app.models.sleep_daily import SleepDaily
 from app.models.sleep_detail import SleepDetail
 from app.models.sleep_nap import SleepNap
@@ -1540,6 +1542,20 @@ def save_garmin_daily_sleep(
 
     db.commit()
 
+    # 顺带同步同一天 HRV：与睡眠同口径（起床日），失败不阻塞睡眠入库
+    try:
+        hr = save_garmin_daily_hrv(
+            connect_id=connect_id,
+            date=calendar_date.isoformat(),
+            db=db,
+            current_user=current_user,
+        )
+        if hr.get("has_data"):
+            print(f"[sleep] 顺带同步 HRV {calendar_date}: {hr.get('hrvValue')}ms")
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        print(f"[sleep] 顺带同步 HRV 失败 {calendar_date}: {str(e)[:200]}")
+
     return {
         "has_data": True,
         "id": daily_record.id,
@@ -1605,3 +1621,287 @@ def sync_monthly_sleep(
         "with_data": with_data,
         "skipped_future": False,
     }
+
+
+# ==================== HRV 数据 ====================
+#
+# 端点 GET /hrv-service/hrv/{day}（garmin.cn 实测可用），与睡眠同口径：
+# calendar_date = 起床那天。返回 hrvSummary（汇总）+ hrvReadings（夜间逐条读数，
+# 约 5 分钟一条，一夜 70~90 条）+ 睡眠窗口时间戳。
+#
+# 两个实测坑：
+#   1. 账号 onboarding 期间 hrvSummary.baseline 为 null，相关列全部允许 NULL；
+#   2. 历史只保留约 6~8 周，更早日期接口返回 None，同步时幂等跳过。
+
+
+def _pick(data: Any, *keys, default=None):
+    """从 dict 里按多个候选键名取值，取到第一个非 None 的就返回。"""
+    if not isinstance(data, dict):
+        return default
+    for key in keys:
+        value = data.get(key)
+        if value is not None:
+            return value
+    return default
+
+
+def _pick_deep(data: Any, *keys, default=None, max_depth=4):
+    """在嵌套结构里按 key 名找第一个非 None 的值（baseline 这类子结构用）。"""
+    if isinstance(data, dict):
+        for key in keys:
+            if data.get(key) is not None:
+                return data[key]
+    if max_depth <= 0:
+        return default
+    if isinstance(data, dict):
+        for value in data.values():
+            found = _pick_deep(value, *keys, default=None, max_depth=max_depth - 1)
+            if found is not None:
+                return found
+    elif isinstance(data, list):
+        for item in data:
+            found = _pick_deep(item, *keys, default=None, max_depth=max_depth - 1)
+            if found is not None:
+                return found
+    return default
+
+
+def get_garmin_daily_hrv(
+    connect_id: int,
+    date: str,
+    db: Session,
+    current_user: User,
+) -> Optional[dict]:
+    """从佳明获取指定日期的 HRV 数据。
+
+    calendarDate 采用佳明口径 = 起床那天，例如 12/11 晚上睡到 12/12 早上，
+    传 date=2026-12-12 可以取到这一夜的 HRV。
+
+    :return: 佳明原始 JSON；当天没有 HRV 记录时返回 None
+    """
+    config = get_garmin_connect(connect_id, db, current_user)
+    if not config:
+        raise HTTPException(status_code=404, detail="未找到 Garmin 授权配置")
+
+    client = _garmin_client(config, db, current_user)
+    region = (config.region or "").upper()
+    domain = "garmin.cn" if region == "CN" else "garmin.com"
+
+    api_path = f"/hrv-service/hrv/{date}"
+
+    try:
+        with log_request(
+            current_user=current_user,
+            req_url=f"https://connect.{domain}{api_path}",
+            req_method="GET",
+            log_type="query",
+            module_name="garmin",
+            op_desc=f"获取 Garmin {date} HRV 数据",
+        ):
+            try:
+                raw = client.connectapi(api_path)
+            except Exception:
+                # token 可能过期：刷新本连接凭证后重试一次
+                config = _relogin_garmin(config, db, current_user)
+                client = _garmin_client(config, db, current_user)
+                raw = client.connectapi(api_path)
+        return raw if isinstance(raw, dict) else None
+    except Exception as e:
+        print(f"获取 Garmin HRV 数据失败: {str(e)}")
+        raise HTTPException(
+            status_code=500, detail=f"获取 Garmin HRV 数据失败: {str(e)}"
+        )
+
+
+def save_garmin_daily_hrv(
+    connect_id: int,
+    date: str,
+    db: Session,
+    current_user: User,
+) -> dict:
+    """从佳明获取指定日期的 HRV 数据，并保存到数据库。
+
+    1. 调用 Garmin API 获取 HRV 数据（当天无记录时幂等跳过）
+    2. 将汇总数据 upsert 到 t_hrv_daily
+    3. 全量替换该日的逐条读数到 t_hrv_reading（保证重复同步幂等）
+    """
+    raw_data = get_garmin_daily_hrv(
+        connect_id=connect_id,
+        date=date,
+        db=db,
+        current_user=current_user,
+    )
+
+    if not raw_data:
+        return {"has_data": False, "calendarDate": date}
+
+    summary = raw_data.get("hrvSummary")
+    if not isinstance(summary, dict) or not summary:
+        return {"has_data": False, "calendarDate": date}
+
+    baseline = summary.get("baseline") if isinstance(summary.get("baseline"), dict) else {}
+
+    calendar_date = _parse_date(summary.get("calendarDate") or date)
+
+    # 1. Upsert HrvDaily（每日汇总）
+    daily_record = (
+        db.query(HrvDaily)
+        .filter(
+            HrvDaily.user_id == current_user.id,
+            HrvDaily.calendar_date == calendar_date,
+        )
+        .first()
+    )
+
+    if daily_record:
+        daily_record.connect_id = connect_id
+    else:
+        daily_record = HrvDaily(
+            user_id=current_user.id,
+            calendar_date=calendar_date,
+            connect_id=connect_id,
+        )
+        db.add(daily_record)
+
+    daily_record.hrv_value = _pick(summary, "lastNightAvg")
+    daily_record.weekly_avg = _pick(summary, "weeklyAvg")
+    daily_record.last_night_5min_high = _pick(summary, "lastNight5MinHigh")
+    daily_record.baseline_low = _pick(baseline, "lowUpper", "low")
+    daily_record.balanced_low = _pick(baseline, "balancedLow", "balanced_low")
+    daily_record.balanced_upper = _pick(baseline, "balancedUpper", "balanced_upper")
+    daily_record.baseline_marker_value = _pick(baseline, "markerValue", "marker_value")
+    daily_record.status = _pick(summary, "status")
+    daily_record.feedback_phrase = _pick(summary, "feedbackPhrase")
+    daily_record.sleep_start_at = _parse_gmt(raw_data.get("sleepStartTimestampGMT"))
+    daily_record.sleep_end_at = _parse_gmt(raw_data.get("sleepEndTimestampGMT"))
+    daily_record.raw = raw_data
+
+    # flush：拿到 daily_record.id 供明细关联（否则 INSERT 时 daily_id 为 None）
+    db.flush()
+
+    # 2. 明细：全量替换该日读数，保证幂等
+    db.query(HrvReading).filter(HrvReading.daily_id == daily_record.id).delete()
+    readings = raw_data.get("hrvReadings") or []
+    saved_readings = 0
+    for reading in readings:
+        if not isinstance(reading, dict):
+            continue
+        reading_time = _parse_gmt(reading.get("readingTimeGMT"))
+        if reading_time is None:
+            continue
+        try:
+            value = int(reading.get("hrvValue"))
+        except (TypeError, ValueError):
+            continue
+        db.add(
+            HrvReading(
+                daily_id=daily_record.id,
+                hrv_value=value,
+                reading_time_gmt=reading_time,
+                reading_time_local=_parse_gmt(reading.get("readingTimeLocal")),
+            )
+        )
+        saved_readings += 1
+
+    db.commit()
+
+    return {
+        "has_data": True,
+        "id": daily_record.id,
+        "calendarDate": calendar_date.isoformat(),
+        "hrvValue": daily_record.hrv_value,
+        "weeklyAvg": daily_record.weekly_avg,
+        "lastNight5MinHigh": daily_record.last_night_5min_high,
+        "status": daily_record.status,
+        "feedbackPhrase": daily_record.feedback_phrase,
+        "readingCount": saved_readings,
+    }
+
+
+def sync_monthly_hrv(
+    connect_id: int,
+    month: str,
+    db: Session,
+    current_user: User,
+) -> dict:
+    """逐日同步指定月份的 HRV 数据。
+
+    month 采用佳明口径的归属月（起床那天所在月）。
+    当前月只同步到今天（含），避免无谓请求未来日期。
+    每天复用 save_garmin_daily_hrv，天然幂等（重复同步只覆盖）。
+    """
+    try:
+        year, mon = (int(part) for part in month.split("-"))
+    except (ValueError, AttributeError):
+        raise ValueError("月份格式错误，请使用 YYYY-MM 格式")
+
+    import calendar as _cal
+
+    days_in_month = _cal.monthrange(year, mon)[1]
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    month_start = date(year, mon, 1)
+    if month_start > today:
+        return {"month": month, "synced": 0, "with_data": 0, "skipped_future": True}
+
+    synced = 0
+    with_data = 0
+    for d in range(1, days_in_month + 1):
+        day = date(year, mon, d)
+        if day > today:
+            break
+        res = save_garmin_daily_hrv(
+            connect_id=connect_id,
+            date=day.isoformat(),
+            db=db,
+            current_user=current_user,
+        )
+        synced += 1
+        if res.get("has_data"):
+            with_data += 1
+
+    return {
+        "month": month,
+        "synced": synced,
+        "with_data": with_data,
+        "skipped_future": False,
+    }
+
+
+def sync_daily_hrv_for_all_masters(db: Session, date: str = None) -> dict:
+    """批量同步：所有主账号为佳明的用户，各同步指定日期（默认本地今天）的 HRV。
+
+    单个用户失败只记进 errors，不影响其他人。
+    """
+    connects = find_master_garmin_connects(db)
+    summary = {
+        "total": len(connects),
+        "synced": 0,
+        "failed": 0,
+        "details": [],
+        "errors": [],
+    }
+
+    for connect in connects:
+        user = db.query(User).filter(User.id == connect.user_id).first()
+        if user is None:
+            summary["failed"] += 1
+            summary["errors"].append({"connect_id": connect.id, "reason": "用户不存在"})
+            continue
+
+        d = date if date else _today_in_user_tz(user)
+        try:
+            result = save_garmin_daily_hrv(
+                connect_id=connect.id, date=d, db=db, current_user=user
+            )
+            summary["synced"] += 1
+            summary["details"].append(
+                {"connect_id": connect.id, "user_id": user.id, "date": d, "result": result}
+            )
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            summary["failed"] += 1
+            summary["errors"].append(
+                {"connect_id": connect.id, "user_id": user.id, "reason": str(e)[:300]}
+            )
+
+    return summary
