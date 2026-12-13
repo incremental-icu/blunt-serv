@@ -3,6 +3,7 @@ from sqlalchemy import (
     BigInteger,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -47,6 +48,9 @@ class RunRecord(Base):
     hr = Column(Integer, nullable=True, comment="瞬时心率")
     speed = Column(Numeric(8, 3), nullable=True, comment="瞬时速度(m/s)")
     elevation = Column(Numeric(10, 2), nullable=True, comment="瞬时海拔(米)")
+    # WGS84 十进制度（FIT position_* 半圆换算），纯 SVG 轨迹渲染用
+    latitude = Column(Float, nullable=True, comment="WGS84 纬度(度)")
+    longitude = Column(Float, nullable=True, comment="WGS84 经度(度)")
 
     created_at = Column(
         DateTime(timezone=True),
