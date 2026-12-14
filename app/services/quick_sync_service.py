@@ -2,12 +2,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from sqlalchemy.orm import Session
 
+from app.models.task import Task
 from app.models.user import User
 from app.services import platform_session
 from app.services.sync_run_service import finalize, record_item, start_run
 from app.utils.logger_utils import log_operation_async
 
 MAX_WORKERS = 3  # 下载/上传并发上限
+
+# 连续认证失败多少次后自动停用任务
+AUTH_FAILURE_THRESHOLD = 10
 
 
 def _log_denied(current_user: User, connect_id: int, reason: str, role: str) -> None:
@@ -21,6 +25,96 @@ def _log_denied(current_user: User, connect_id: int, reason: str, role: str) -> 
             f"user_id={current_user.id}"
         ),
     )
+
+
+# ── 错误分类 ──────────────────────────────────────────────────────────────
+
+_AUTH_KEYWORDS = (
+    "401", "403", "unauthorized", "invalid_token", "invalid_grant",
+    "认证失败", "密码错误", "password", "invalid credentials",
+    "token expired", "token invalid", "reauth", "重新认证",
+)
+
+
+def _classify_error(error_message: str) -> str:
+    """根据错误信息判断失败类型。
+
+    Returns:
+        'auth'     — 认证/凭据类错误（密码改了、token 失效等）
+        'network'  — 网络/超时类错误（可自愈）
+        'data'     — 数据格式/解析类错误
+        'unknown'  — 无法归类
+    """
+    msg = (error_message or "").lower()
+    if any(kw in msg for kw in _AUTH_KEYWORDS):
+        return "auth"
+    net_keywords = ("timeout", "connection", "network", "dns", "ssl", "reset", "refused")
+    if any(kw in msg for kw in net_keywords):
+        return "network"
+    data_keywords = ("parse", "json", "format", "typeerror", "keyerror", "attributeerror")
+    if any(kw in msg for kw in data_keywords):
+        return "data"
+    return "unknown"
+
+
+def _post_finalize_task_check(
+    db: Session,
+    run,
+    task_id: int | None,
+    current_user: User,
+    source_connect,
+    target_connect,
+) -> None:
+    """finalize 之后检查任务失败计数。
+
+    - 认证失败 → consecutive_failures += 1，达阈值自动停用 + 发邮件
+    - 成功/无差异 → consecutive_failures 归零
+    - 非认证失败 → 不计数（网络/数据错误可能自愈）
+    - 手动触发（task_id=None）→ 跳过
+    """
+    if task_id is None:
+        return
+
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if task is None:
+        return
+
+    if run.status in ("success", "partial", "no_diff"):
+        # 同步成功，重置连续失败计数
+        if task.consecutive_failures != 0:
+            task.consecutive_failures = 0
+            db.add(task)
+            db.commit()
+        return
+
+    # 失败/错误：仅认证类错误计数
+    error_type = getattr(run, "error_type", None)
+    if error_type != "auth":
+        return
+
+    task.consecutive_failures = (task.consecutive_failures or 0) + 1
+    task.last_failure_at = run.finished_at
+    db.add(task)
+    db.commit()
+
+    if task.consecutive_failures >= AUTH_FAILURE_THRESHOLD and task.is_active:
+        task.is_active = False
+        db.add(task)
+        db.commit()
+
+        # 发邮件通知
+        try:
+            from app.services.notification_service import send_task_disabled_email
+
+            task_desc = f"{source_connect.source_type} → {target_connect.source_type}"
+            send_task_disabled_email(
+                user_email=current_user.user_email,
+                task_description=task_desc,
+                failure_count=task.consecutive_failures,
+                error_message=run.error_message or "认证失败",
+            )
+        except Exception:
+            pass  # 邮件发送失败不影响主流程
 
 
 def _format_local_time(dt):
@@ -181,12 +275,12 @@ def run_quick_sync(
         db.commit()
 
         if not source_activities:
-            finalize(
-                db, run, error_message=f"源平台 {source_id} 获取最新 {count} 条数据失败"
-            )
+            err_msg = f"源平台 {source_id} 获取最新 {count} 条数据失败"
+            finalize(db, run, error_message=err_msg, error_type=_classify_error(err_msg))
+            _post_finalize_task_check(db, run, task_id, current_user, source_connect, target_connect)
             return {
                 "status": "error",
-                "message": f"源平台 {source_id} 获取最新 {count} 条数据失败",
+                "message": err_msg,
             }
         # 目标账号为空（新账号首同步）时，源侧全部视为差异并继续上传，不再判失败
         diff_source_only = _diff_activities(source_activities, target_activities)
@@ -195,6 +289,7 @@ def run_quick_sync(
         db.commit()
         if not diff_source_only:
             finalize(db, run)
+            _post_finalize_task_check(db, run, task_id, current_user, source_connect, target_connect)
             return {
                 "status": "success",
                 "message": "源平台没有需要上传的数据，完成同步",
@@ -268,6 +363,7 @@ def run_quick_sync(
                 )
 
         finalize(db, run)
+        _post_finalize_task_check(db, run, task_id, current_user, source_connect, target_connect)
 
         return {
             "status": "success",
@@ -285,6 +381,12 @@ def run_quick_sync(
             },
         }
     except Exception as e:
+        err_msg = f"执行异常: {str(e)}"
         if run is not None:
-            finalize(db, run, error_message=f"执行异常: {str(e)}")
-        return {"status": "error", "message": f"执行异常: {str(e)}"}
+            finalize(db, run, error_message=err_msg, error_type=_classify_error(err_msg))
+            # source_connect / target_connect 可能在异常前未赋值
+            sc = locals().get("source_connect")
+            tc = locals().get("target_connect")
+            if sc is not None and tc is not None:
+                _post_finalize_task_check(db, run, task_id, current_user, sc, tc)
+        return {"status": "error", "message": err_msg}

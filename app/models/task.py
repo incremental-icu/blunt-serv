@@ -7,6 +7,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    String,
 )
 from sqlalchemy.orm import relationship
 
@@ -64,6 +65,17 @@ class Task(Base):
         default=True,
         nullable=True,
         comment="任务是否激活",
+    )
+    consecutive_failures = Column(
+        Integer,
+        default=0,
+        nullable=False,
+        comment="连续认证失败次数，成功后归零，达阈值自动停用",
+    )
+    last_failure_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="最后一次认证失败时间",
     )
     created_at = Column(
         DateTime(timezone=True),
