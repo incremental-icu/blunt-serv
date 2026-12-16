@@ -207,10 +207,10 @@ def _job_backup_fit() -> None:
 
 
 def _job_sync_google_calendar() -> None:
-    """睡眠（含逐条小睡）与运动写入专用 Google 日历，默认同步用户时区「今天」。"""
+    """睡眠（含逐条小睡）与运动写入专用 Google 日历，默认同步用户时区「昨天+今天」。"""
     _safe_job(
         "sync_google_calendar",
-        lambda db: google_calendar_sync_service.sync_calendar_for_cron_user(db),
+        lambda db: google_calendar_sync_service.sync_calendar_for_cron_user(db, days=2),
     )
 
 
@@ -284,18 +284,19 @@ def _register_periodic_sync_jobs() -> None:
         coalesce=True,
         max_instances=1,
     )
-    # 睡眠/运动 → Google 日历：每天 00:00 UTC（上海 08:00），
-    # 同步用户时区的「今天」；昨晚的睡眠在 23:00 UTC 的睡眠同步 job 已落库。
-    scheduler.add_job(
-        _job_sync_google_calendar,
-        trigger="cron",
-        hour="0",
-        id="sync_google_calendar",
-        replace_existing=True,
-        misfire_grace_time=3600,
-        coalesce=True,
-        max_instances=1,
-    )
+    # 睡眠/运动 → Google 日历：每天 09:00 + 12:00（北京时间），同步「昨天+今天」两天窗口。
+    # 09:00 接住昨晚完整睡眠 + 今天上午已产生的运动；12:00 幂等重跑补漏。
+    for hour_utc, job_id in [("1", "sync_google_calendar_morning"), ("4", "sync_google_calendar_noon")]:
+        scheduler.add_job(
+            _job_sync_google_calendar,
+            trigger="cron",
+            hour=hour_utc,
+            id=job_id,
+            replace_existing=True,
+            misfire_grace_time=3600,
+            coalesce=True,
+            max_instances=1,
+        )
     # # 备份 FIT 到对象存储：每天 00:00 / 12:00 UTC（对应上海 08:00 / 20:00）
     # scheduler.add_job(
     #     _job_backup_fit,
@@ -311,7 +312,8 @@ def _register_periodic_sync_jobs() -> None:
         "[scheduler] registered periodic sync jobs: "
         "sync_heart_rate_all(0-16,22,23), sync_sleep_all(23,1), sync_hrv_all(23,1), "
         "sync_fitness_metrics_all(23), sync_main_activity_all(*/6), "
-        "refresh_garmin_count(16), sync_google_calendar(0), "
+        "refresh_garmin_count(16), "
+        "sync_google_calendar_morning(1), sync_google_calendar_noon(4), "
         "backup_fit(0,12) [UTC]"
     )
 

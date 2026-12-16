@@ -27,7 +27,7 @@ This document describes how to interact with and use this project effectively.
 ## Project Structure
 
 ```
-blunt-serv/
+incremental-serve/
 ├── app/
 │   ├── api/v1/endpoints/      # API route handlers
 │   ├── core/                  # Core configurations &amp; security
@@ -90,7 +90,7 @@ Pull requests trigger AI review when commented with: `/gemini-review`
 
 ### Services
 
-Located in [app/services/](file:///home/inrenping/projects/github/blunt-serv/app/services)
+Located in [app/services/](file:///home/inrenping/projects/github/incremental-serve/app/services)
 
 ## Working Principles
 

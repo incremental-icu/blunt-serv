@@ -43,10 +43,12 @@ def finish_run(
     run: SyncRun,
     status: str,
     error_message: str | None = None,
+    error_type: str | None = None,
 ) -> SyncRun:
     """结束批次，更新汇总与耗时。"""
     run.status = status
     run.error_message = error_message
+    run.error_type = error_type
     run.finished_at = datetime.now(timezone.utc)
     if run.started_at:
         run.duration_ms = int(
@@ -68,10 +70,10 @@ def _derive_status(run: SyncRun) -> str:
     return "failed"
 
 
-def finalize(db: Session, run: SyncRun, error_message: str | None = None) -> SyncRun:
+def finalize(db: Session, run: SyncRun, error_message: str | None = None, error_type: str | None = None) -> SyncRun:
     """依据计数自动判定批次最终状态。"""
     if error_message:
-        return finish_run(db, run, "error", error_message)
+        return finish_run(db, run, "error", error_message, error_type)
     return finish_run(db, run, _derive_status(run))
 
 

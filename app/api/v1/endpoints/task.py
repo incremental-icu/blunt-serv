@@ -144,6 +144,8 @@ def _task_to_dict(task: Task, items: List[TaskItem]) -> dict:
         "hours": task.hours or ([task.hour] if task.hour is not None else []),
         "minute": task.minute,
         "is_active": task.is_active,
+        "consecutive_failures": task.consecutive_failures or 0,
+        "last_failure_at": task.last_failure_at,
         "created_at": task.created_at,
         "updated_at": task.updated_at,
         "items": [
@@ -320,6 +322,10 @@ def toggle_task(
         return {"status": "error", "message": "任务不存在或无权访问"}
 
     task.is_active = request.is_active
+    # 用户手动重新启用任务时，重置连续失败计数
+    if request.is_active:
+        task.consecutive_failures = 0
+        task.last_failure_at = None
     db.commit()
     db.refresh(task)
     items = (

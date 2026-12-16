@@ -85,6 +85,11 @@ class SyncRun(Base):
         comment="批次状态：success/partial/failed/no_diff/error",
     )
     error_message = Column(Text, nullable=True, comment="批次级异常信息")
+    error_type = Column(
+        String(32),
+        nullable=True,
+        comment="错误类型：auth/network/data/unknown，仅 status=failed/error 时有值",
+    )
     started_at = Column(
         DateTime(timezone=True),
         nullable=False,

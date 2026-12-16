@@ -79,7 +79,7 @@
 ## 目录结构
 
 ```
-blunt-serv/
+incremental-serve/
 ├── app/
 │   ├── main.py                  # FastAPI 入口（lifespan 启停调度器）
 │   ├── api/v1/endpoints/        # 路由层（auth/user/garmin/coros/base/
