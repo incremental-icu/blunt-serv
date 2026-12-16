@@ -124,7 +124,9 @@ def sync_calendar_to_google(
     email = os.getenv("CRON_SYNC_USER_EMAIL", "inrenping")
     if current_user is not None:
         # Clerk JWT 路径：仅 owner 本人可触发
-        if current_user.user_email.lower() != email.lower():
+        # 按 ID 比对（email 可能是完整邮箱 vs 环境变量只存了用户名，字符串比对不可靠）
+        target_user = get_user_by_username(db, email) or get_user_by_email(db, email)
+        if target_user is None or target_user.id != current_user.id:
             raise HTTPException(
                 status_code=403,
                 detail="仅日历同步目标用户（owner）可操作",
