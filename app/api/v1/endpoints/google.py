@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.cron_auth import _require_cron_token
+from app.core.security import get_current_user_optional
 from app.db.session import get_db
 from app.services import google_calendar_sync_service
 from app.services.user_service import get_user_by_email, get_user_by_username
@@ -112,18 +113,31 @@ def sync_calendar_to_google(
     day: int = Query(None, description="指定同步日期：日"),
     dry_run: bool = Query(False, description="只计算差异，不写 Google 日历"),
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user_optional),
 ):
     """把定时任务账号的睡眠（含逐条小睡）与运动同步到专用 Google 日历。
 
-    仅允许 X-Sync-Token 调用（GitHub Actions / 手动运维）。
+    鉴权：优先验 Clerk JWT（限 owner 本人），无 Authorization 头时回退 X-Sync-Token（cron）。
     year/month/day 同时传时只同步这一天；不传则按 days 回看（含今天）。
     dry_run=true 可先看新建/更新/跳过/删除数量，确认后再正式写入。
     """
-    _require_cron_token(request)
     email = os.getenv("CRON_SYNC_USER_EMAIL", "inrenping")
-    user = get_user_by_username(db, email) or get_user_by_email(db, email)
-    if user is None:
-        raise HTTPException(status_code=404, detail=f"定时任务目标用户 {email} 不存在")
+    if current_user is not None:
+        # Clerk JWT 路径：仅 owner 本人可触发
+        if current_user.user_email.lower() != email.lower():
+            raise HTTPException(
+                status_code=403,
+                detail="仅日历同步目标用户（owner）可操作",
+            )
+        user = current_user
+    else:
+        # Cron 路径：X-Sync-Token
+        _require_cron_token(request)
+        user = get_user_by_username(db, email) or get_user_by_email(db, email)
+        if user is None:
+            raise HTTPException(
+                status_code=404, detail=f"定时任务目标用户 {email} 不存在"
+            )
 
     try:
         result = google_calendar_sync_service.sync_calendar(

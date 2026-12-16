@@ -609,6 +609,7 @@ def sync_calendar(
 
 def sync_calendar_for_cron_user(
     db: Session,
+    days: int = 1,
     year: int | None = None,
     month: int | None = None,
     day: int | None = None,
@@ -616,7 +617,7 @@ def sync_calendar_for_cron_user(
 ) -> dict:
     """定时任务入口：按 CRON_SYNC_USER_EMAIL 定位目标用户。
 
-    不传年月日时同步「用户时区的今天」（上午 8 点昨晚睡眠已落库）。
+    不传年月日时按 days 回看（含今天），默认 1 天。
     """
     email = os.getenv("CRON_SYNC_USER_EMAIL", "inrenping")
     user = get_user_by_username(db, email) or get_user_by_email(db, email)
@@ -630,6 +631,7 @@ def sync_calendar_for_cron_user(
     return sync_calendar(
         db=db,
         user=user,
+        days=days,
         year=year,
         month=month,
         day=day,
